@@ -55,7 +55,6 @@ GENERAL:
 - 'gave money to X' → lend_money(); 'X returned money' → record_repayment().
 - 'lend', 'borrowed by', 'gave to' → lending, NOT expense.
 """,
-
 )
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -67,7 +66,6 @@ def is_inspect_mode():
 
 @contextmanager
 def get_db():
-    # Skip DB connection during build/inspect phase
     if is_inspect_mode():
         raise RuntimeError("DB not available during inspect")
     db_url = os.getenv("DATABASE_URL")
@@ -86,7 +84,7 @@ def get_db():
         raise
     finally:
         conn.close()
-        
+
 def _run(conn, sql, params=None):
     cur = conn.cursor()
     cur.execute(sql, params or ())
@@ -106,32 +104,36 @@ def _today() -> str:
 
 # ── init_db ───────────────────────────────────────────────────────────────────
 def init_db():
+    # ✅ CRITICAL FIX: skip DB connection entirely during fastmcp build-time inspect
+    if is_inspect_mode():
+        print("⏭️  Skipping DB init (inspect mode)")
+        return
+
     with get_db() as conn:
         _run(conn, """
         CREATE TABLE IF NOT EXISTS accounts (
             id              SERIAL PRIMARY KEY,
             bank_name       TEXT NOT NULL,
-            nickname        TEXT,                          -- e.g. "My BOB", "Mom HDFC"
+            nickname        TEXT,
             display_name    TEXT NOT NULL,
             account_type    TEXT NOT NULL CHECK(account_type IN
                             ('savings','current','cash','credit_card','wallet','upi')),
             balance         NUMERIC(14,2) DEFAULT 0,
             currency        TEXT DEFAULT 'INR',
             is_default      BOOLEAN DEFAULT FALSE,
-            is_own          BOOLEAN DEFAULT TRUE,          -- FALSE for family/shared accounts
-            owner_name      TEXT,                          -- e.g. "Mom", "Dad", "Self"
-            credit_limit    NUMERIC(14,2),                 -- for credit_card type
+            is_own          BOOLEAN DEFAULT TRUE,
+            owner_name      TEXT,
+            credit_limit    NUMERIC(14,2),
             created_at      TIMESTAMPTZ DEFAULT NOW()
         )""")
 
-        # Payment instruments: each UPI ID or card linked to an account
         _run(conn, """
         CREATE TABLE IF NOT EXISTS payment_instruments (
             id           SERIAL PRIMARY KEY,
             account_id   INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
             type         TEXT NOT NULL CHECK(type IN ('upi','debit_card','credit_card','net_banking')),
-            identifier   TEXT NOT NULL,        -- UPI: 'harsh@okaxis'; card: last 4 digits '4242'; net: 'HDFC NB'
-            label        TEXT,                 -- friendly label e.g. 'GPay UPI', 'Visa Debit *4242'
+            identifier   TEXT NOT NULL,
+            label        TEXT,
             is_primary   BOOLEAN DEFAULT FALSE,
             created_at   TIMESTAMPTZ DEFAULT NOW(),
             UNIQUE(account_id, identifier)
@@ -155,7 +157,7 @@ def init_db():
             to_account_id       INTEGER REFERENCES accounts(id),
             payment_method      TEXT DEFAULT 'cash' CHECK(payment_method IN
                                 ('cash','upi','debit_card','credit_card','net_banking','other')),
-            instrument_id       INTEGER REFERENCES payment_instruments(id),  -- which card/UPI was used
+            instrument_id       INTEGER REFERENCES payment_instruments(id),
             description         TEXT,
             note                TEXT,
             date                DATE NOT NULL DEFAULT CURRENT_DATE,
@@ -250,7 +252,7 @@ def init_db():
         ]:
             _run(conn, "INSERT INTO categories(name,parent_id,icon) VALUES(%s,%s,%s) ON CONFLICT(name) DO NOTHING", (name,pid,icon))
 
-        # Default cash wallet (always present, no bank)
+        # Default cash wallet
         _run(conn, """
             INSERT INTO accounts(bank_name,nickname,display_name,account_type,balance,is_default,is_own,owner_name)
             VALUES('Cash','Wallet','Cash Wallet','cash',0,FALSE,TRUE,'Self')
@@ -265,18 +267,9 @@ def init_db():
 # ══════════════════════════════════════════════════════════════════════════════
 
 def _resolve_account(conn, hint: str):
-    """
-    Smart account resolution:
-    1. Exact nickname match (case-insensitive)
-    2. Partial nickname / display_name / bank_name match
-    3. Match by owner_name (e.g. "mom", "dad")
-    Returns None if not found.
-    """
     p = f"%{hint.lower()}%"
-    # Priority 1: exact nickname
     row = _one(conn, "SELECT * FROM accounts WHERE lower(nickname)=lower(%s) LIMIT 1", (hint,))
     if row: return row
-    # Priority 2: partial match across key fields + owner_name
     return _one(conn, """
         SELECT * FROM accounts
         WHERE lower(nickname) LIKE %s
@@ -288,7 +281,6 @@ def _resolve_account(conn, hint: str):
 
 
 def _resolve_by_instrument(conn, identifier: str):
-    """Resolve account by UPI ID or card last-4 digits."""
     p = f"%{identifier.lower()}%"
     row = _one(conn, """
         SELECT a.*, pi.id as instrument_id, pi.type as instrument_type, pi.label as instrument_label
@@ -318,7 +310,6 @@ def _default_account(conn):
 
 
 def _list_real_accounts(conn) -> list:
-    """All accounts except cash wallet — used for ambiguity checks."""
     return _all(conn, """
         SELECT * FROM accounts
         WHERE account_type != 'cash'
@@ -327,10 +318,6 @@ def _list_real_accounts(conn) -> list:
 
 
 def _ambiguity_response(accounts: list) -> dict:
-    """
-    Returns a structured response asking the user to clarify which account.
-    The AI should surface this as a question to the user.
-    """
     choices = []
     for a in accounts:
         owner = f" ({a['owner_name']})" if a.get("owner_name") and a["owner_name"] != "Self" else ""
@@ -369,21 +356,17 @@ def setup_bank_account(
     owner_name: str = "Self",
     initial_balance: float = 0,
     make_default: bool = True,
-    # UPI
     upi_id_1: str = "",
     upi_label_1: str = "Primary UPI",
     upi_id_2: str = "",
     upi_label_2: str = "Secondary UPI",
-    # Debit cards (store last 4 digits only — never full number)
     debit_card_last4_1: str = "",
     debit_card_label_1: str = "Debit Card",
     debit_card_last4_2: str = "",
     debit_card_label_2: str = "Second Debit Card",
-    # Credit cards (separate account balance tracking)
     credit_card_last4: str = "",
     credit_card_label: str = "Credit Card",
     credit_limit: float = 0,
-    # Net banking
     net_banking_label: str = "",
 ) -> dict:
     """
@@ -434,7 +417,6 @@ def setup_bank_account(
 
         instruments_added = []
 
-        # Add UPI IDs
         for upi_id, label in [(upi_id_1, upi_label_1), (upi_id_2, upi_label_2)]:
             if upi_id.strip():
                 _run(conn, """
@@ -444,7 +426,6 @@ def setup_bank_account(
                 """, (acc_id, upi_id.strip().lower(), label, not instruments_added))
                 instruments_added.append(f"UPI: {upi_id} ({label})")
 
-        # Add Debit Cards
         for last4, label in [(debit_card_last4_1, debit_card_label_1), (debit_card_last4_2, debit_card_label_2)]:
             if last4.strip() and last4.isdigit() and len(last4) == 4:
                 _run(conn, """
@@ -454,7 +435,6 @@ def setup_bank_account(
                 """, (acc_id, last4.strip(), label, not instruments_added))
                 instruments_added.append(f"Debit Card *{last4} ({label})")
 
-        # Add Net Banking
         if net_banking_label.strip():
             _run(conn, """
                 INSERT INTO payment_instruments(account_id, type, identifier, label, is_primary)
@@ -463,12 +443,10 @@ def setup_bank_account(
             """, (acc_id, net_banking_label.strip().lower(), net_banking_label.strip()))
             instruments_added.append(f"Net Banking: {net_banking_label}")
 
-        # If credit card was provided, create a SEPARATE credit card account
         cc_account_id = None
         if credit_card_last4.strip() and len(credit_card_last4) == 4:
             cc_nick = f"{nickname} CC" if nickname else f"{bank_name} CC"
             cc_display = f"{cc_nick} (*{credit_card_last4})"
-            cc_balance = -credit_limit if credit_limit else 0  # credit cards start at full available limit
             cur2 = _run(conn, """
                 INSERT INTO accounts(bank_name,nickname,display_name,account_type,balance,is_default,is_own,owner_name,credit_limit)
                 VALUES(%s,%s,%s,'credit_card',%s,FALSE,%s,%s,%s) RETURNING id
@@ -497,7 +475,6 @@ def setup_bank_account(
             result["credit_card_account_id"] = cc_account_id
             result["credit_card_note"] = "Credit card tracked as a separate account for accurate balance management."
 
-        # Suggest next steps if no instruments added
         if not instruments_added:
             result["setup_incomplete"] = True
             result["next_steps"] = [
@@ -554,9 +531,7 @@ def add_payment_instrument(
 
 @mcp.tool
 def list_payment_instruments(account_hint: str = "") -> list[dict]:
-    """
-    List all payment instruments (UPI IDs, cards) across all or a specific account.
-    """
+    """List all payment instruments (UPI IDs, cards) across all or a specific account."""
     with get_db() as conn:
         if account_hint:
             acc = _resolve_account(conn, account_hint)
@@ -754,7 +729,6 @@ def add_expense(
         instrument_id = None
         inferred_method = payment_method
 
-        # ── Resolution priority 1: UPI ID ──────────────────────────────────
         if upi_id.strip():
             row = _resolve_by_instrument(conn, upi_id.strip())
             if row:
@@ -767,7 +741,6 @@ def add_expense(
                     "fix": f"Call add_payment_instrument() to link '{upi_id}' to an account first."
                 }
 
-        # ── Resolution priority 2: Card last-4 ─────────────────────────────
         elif card_last4.strip():
             row = _resolve_by_instrument(conn, card_last4.strip())
             if row:
@@ -782,17 +755,14 @@ def add_expense(
                     "fix": f"Call add_payment_instrument(type='debit_card', identifier='{card_last4}') to link it."
                 }
 
-        # ── Resolution priority 3: Explicit account name ────────────────────
         elif account.strip():
             acc = _resolve_account(conn, account.strip())
             if not acc:
                 return {"error": f"Account '{account}' not found.", "tip": "Use list_accounts() to see nicknames."}
 
-        # ── Resolution priority 4: Ambiguity check ──────────────────────────
         else:
             real_accounts = _list_real_accounts(conn)
             if len(real_accounts) > 1:
-                # Multiple accounts → MUST ask user
                 return _ambiguity_response(real_accounts)
             elif len(real_accounts) == 1:
                 acc = real_accounts[0]
@@ -802,7 +772,6 @@ def add_expense(
         if not acc:
             return {"error": "No account found. Call setup_bank_account() first."}
 
-        # ── Infer payment method from account type ──────────────────────────
         if not inferred_method:
             type_map = {"cash": "cash", "credit_card": "credit_card", "upi": "upi"}
             inferred_method = type_map.get(acc["account_type"], "debit_card")
@@ -906,8 +875,7 @@ def transfer_funds(amount: float, from_account: str, to_account: str, note: str 
 @mcp.tool
 def pay_credit_card_bill(credit_card_hint: str, amount: float, from_account: str, note: str = "") -> dict:
     """
-    Pay a credit card bill — transfers from bank account to credit card account,
-    reducing the outstanding credit card balance.
+    Pay a credit card bill — transfers from bank account to credit card account.
 
     Args:
         credit_card_hint: Nickname of credit card account e.g. 'My BOB CC'
@@ -924,7 +892,7 @@ def pay_credit_card_bill(credit_card_hint: str, amount: float, from_account: str
             return {"error": f"Insufficient balance in '{bank['display_name']}' (Rs{bank['balance']:.2f})."}
 
         _run(conn, "UPDATE accounts SET balance=balance-%s WHERE id=%s", (amount, bank["id"]))
-        _run(conn, "UPDATE accounts SET balance=balance-%s WHERE id=%s", (amount, cc["id"]))  # reduces outstanding
+        _run(conn, "UPDATE accounts SET balance=balance-%s WHERE id=%s", (amount, cc["id"]))
 
         _run(conn, """
             INSERT INTO transactions(type,amount,account_id,to_account_id,description,note,date,payment_method)
@@ -1203,10 +1171,7 @@ def lending_history(person_name: str) -> dict:
 
 @mcp.tool
 def generate_upi_link(upi_id: str, amount: float, name: str = "", note: str = "") -> dict:
-    """
-    Generate a UPI deep link — opens PhonePe / GPay / Paytm with pre-filled details.
-    User must approve the payment manually in their UPI app.
-    """
+    """Generate a UPI deep link — opens PhonePe / GPay / Paytm with pre-filled details."""
     link = f"upi://pay?pa={upi_id}&am={amount}&cu=INR"
     if name: link += f"&pn={name.replace(' ', '%20')}"
     if note: link += f"&tn={note.replace(' ', '%20')}"
@@ -1602,7 +1567,9 @@ def account_health_check() -> str:
 # ENTRY POINT
 # ══════════════════════════════════════════════════════════════════════════════
 
-init_db()  # always runs on import — safe (IF NOT EXISTS)
+# ✅ CRITICAL FIX: init_db() now checks is_inspect_mode() internally
+# so it safely skips DB connection during Docker build-time fastmcp inspect
+init_db()
 
 if __name__ == "__main__":
     mcp.run()

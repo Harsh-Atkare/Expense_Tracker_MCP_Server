@@ -55,16 +55,28 @@ GENERAL:
 - 'gave money to X' → lend_money(); 'X returned money' → record_repayment().
 - 'lend', 'borrowed by', 'gave to' → lending, NOT expense.
 """,
+
 )
 
-DATABASE_URL = os.environ.get("DATABASE_URL")
-if not DATABASE_URL:
-    raise RuntimeError("DATABASE_URL env variable is not set. Add it to .env file.")
+# ── Helpers ───────────────────────────────────────────────────────────────────
+
+def is_inspect_mode():
+    return os.getenv("FASTMCP_INSPECT") == "1"
 
 # ── DB context ────────────────────────────────────────────────────────────────
+
 @contextmanager
 def get_db():
-    conn = psycopg2.connect(DATABASE_URL, cursor_factory=psycopg2.extras.RealDictCursor)
+    # Skip DB connection during build/inspect phase
+    if is_inspect_mode():
+        raise RuntimeError("DB not available during inspect")
+    db_url = os.getenv("DATABASE_URL")
+    if not db_url:
+        raise RuntimeError("DATABASE_URL is not set")
+    conn = psycopg2.connect(
+        db_url,
+        cursor_factory=psycopg2.extras.RealDictCursor
+    )
     conn.autocommit = False
     try:
         yield conn
@@ -74,7 +86,7 @@ def get_db():
         raise
     finally:
         conn.close()
-
+        
 def _run(conn, sql, params=None):
     cur = conn.cursor()
     cur.execute(sql, params or ())

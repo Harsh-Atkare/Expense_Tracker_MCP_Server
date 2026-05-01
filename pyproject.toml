@@ -4,6 +4,7 @@ version = "3.0.0"
 description = "Expense Tracker MCP Server — PostgreSQL/Supabase backend"
 requires-python = ">=3.11"
 dependencies = [
+    "aiosqlite>=0.22.1",
     "fastmcp>=3.2.4",
     "psycopg2-binary>=2.9.9",
     "python-dotenv>=1.0.0",
